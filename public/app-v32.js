@@ -598,6 +598,9 @@ class VoiceChatApp {
             this.stickerGrid = document.getElementById('sticker-grid');
             this.stickerManifest = null;
             this.stickerLottieInstances = [];
+            // Sticker şifre kilidi — session bazlı (sayfa yenilenince tekrar sorar)
+            this.stickerUnlocked = false;
+            this.STICKER_PASSWORD = '275462';
 
             if (this.emojiTabs.length) {
                 this.emojiTabs.forEach(tab => {
@@ -607,10 +610,38 @@ class VoiceChatApp {
                         this.emojiTabs.forEach(t => t.classList.toggle('active', t === tab));
                         if (this.emojiPanelEmojis) this.emojiPanelEmojis.classList.toggle('hidden', target !== 'emojis');
                         if (this.emojiPanelStickers) this.emojiPanelStickers.classList.toggle('hidden', target !== 'stickers');
-                        if (target === 'stickers' && !this.stickerManifest) {
-                            this.loadStickerManifest();
+                        // Kilit ekranı / grid görünürlüğü
+                        if (target === 'stickers') {
+                            this._updateStickerLockUI();
+                            if (this.stickerUnlocked && !this.stickerManifest) {
+                                this.loadStickerManifest();
+                            } else if (!this.stickerUnlocked) {
+                                const pwdInput = document.getElementById('sticker-password-input');
+                                if (pwdInput) setTimeout(() => pwdInput.focus(), 50);
+                            }
                         }
                     });
+                });
+            }
+
+            // === Sticker şifre kilidi — Aç butonu ===
+            const stickerUnlockBtn = document.getElementById('sticker-unlock-btn');
+            if (stickerUnlockBtn) {
+                stickerUnlockBtn.addEventListener('click', () => this._tryUnlockStickers());
+            }
+            // Enter tuşu ile de açılsın
+            const stickerPwdInput = document.getElementById('sticker-password-input');
+            if (stickerPwdInput) {
+                stickerPwdInput.addEventListener('keydown', (e) => {
+                    if (e.key === 'Enter') {
+                        e.preventDefault();
+                        this._tryUnlockStickers();
+                    }
+                });
+                // Yazınca hatayı temizle
+                stickerPwdInput.addEventListener('input', () => {
+                    const err = document.getElementById('sticker-lock-error');
+                    if (err) err.classList.add('hidden');
                 });
             }
         }
@@ -2350,6 +2381,35 @@ class VoiceChatApp {
     // =========================================
     // Sticker (TGS / Lottie) yönetimi
     // =========================================
+    // =========================================
+    // STICKER ŞİFRE KİLİDİ — şifre kontrol + kilit UI
+    // =========================================
+    // Sticker bölümü şifre kontrolü
+    _tryUnlockStickers() {
+        const pwdInput = document.getElementById('sticker-password-input');
+        const err = document.getElementById('sticker-lock-error');
+        const val = (pwdInput && pwdInput.value || '').trim();
+        if (val === this.STICKER_PASSWORD) {
+            this.stickerUnlocked = true;
+            if (pwdInput) pwdInput.value = '';
+            if (err) err.classList.add('hidden');
+            this._updateStickerLockUI();
+            if (!this.stickerManifest) this.loadStickerManifest();
+            this.showToast('🔓', 'Sticker bölümü açıldı!');
+        } else {
+            if (pwdInput) pwdInput.value = '';
+            if (err) err.classList.remove('hidden');
+        }
+    }
+
+    // Kilit ekranı ve grid görünürlüğünü güncelle
+    _updateStickerLockUI() {
+        const lockScreen = document.getElementById('sticker-lock-screen');
+        const grid = document.getElementById('sticker-grid');
+        if (lockScreen) lockScreen.classList.toggle('hidden', this.stickerUnlocked);
+        if (grid) grid.classList.toggle('hidden', !this.stickerUnlocked);
+    }
+
     async loadStickerManifest() {
         if (!this.stickerGrid) return;
         try {

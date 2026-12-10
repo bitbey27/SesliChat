@@ -22,5 +22,11 @@
     "icon": "☕",
     "isLocked": false,
     "password": ""
+  },
+  "vip": {
+    "name": "VİP",
+    "icon": "👑",
+    "isLocked": true,
+    "password": "c2el22pkw"
   }
 }

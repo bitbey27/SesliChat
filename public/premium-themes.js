@@ -13,7 +13,6 @@
         snow: { id: 'snow', icon: '❄️', name: 'Kar Yağışı', desc: 'Gerçek kar taneleri' },
         rain: { id: 'rain', icon: '🌧️', name: 'Yoğun Yağmur', desc: 'Cama çarpan damlalar' },
         huzur: { id: 'huzur', icon: '🕊️', name: 'Huzur', desc: 'Video + dalga sesi' },
-        hayal1: { id: 'hayal1', icon: '💫', name: 'Hayal1', desc: 'Sessiz video arka plan' },
         cicekler: { id: 'cicekler', icon: '🌸', name: 'Çiçekler', desc: 'Video + ses (portre)' }
     };
 
@@ -1134,6 +1133,9 @@
     // TEMA UYGULA
     // ============================================
     function applyTheme(themeId) {
+        // Geçersiz/kaldırılmış tema (örn. eski hayal1) → varsayılana dön
+        if (!THEMES[themeId]) themeId = 'galaxy';
+
         // Önceki temayı durdur
         activeAnimation = null;
         activeCanvases.forEach(c => { try { c.getContext('2d').clearRect(0, 0, c.width, c.height); } catch (e) {} });
@@ -1307,7 +1309,7 @@
         const old = document.getElementById('theme-picker-modal');
         if (old) old.remove();
 
-        const currentTheme = localStorage.getItem('chat-theme') || 'hayal1';
+        const currentTheme = localStorage.getItem('chat-theme') || 'galaxy';
 
         const modal = document.createElement('div');
         modal.id = 'theme-picker-modal';
@@ -1399,8 +1401,8 @@
             });
         }
 
-        // Kaydedilmiş temayı yükle — default HAYAL1
-        const savedTheme = localStorage.getItem('chat-theme') || 'hayal1';
+        // Kaydedilmiş temayı yükle — varsayılan GALAKSİ (hayal1 kaldırıldı)
+        const savedTheme = localStorage.getItem('chat-theme') || 'galaxy';
         // Sayfa yüklenir yüklenmez uygula (1s gecikme — canvas ready olsun)
         setTimeout(() => applyTheme(savedTheme), 1000);
         // Buton ikonunu ayarla

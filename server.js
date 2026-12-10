@@ -121,7 +121,8 @@ let rooms = {
   'genel': { name: 'Genel', icon: '💬', isLocked: false, password: '', users: new Map() },
   'oyun': { name: 'Oyun', icon: '🎮', isLocked: false, password: '', users: new Map() },
   'muzik': { name: 'Müzik', icon: '🎵', isLocked: false, password: '', users: new Map() },
-  'chill': { name: 'Chill', icon: '☕', isLocked: false, password: '', users: new Map() }
+  'chill': { name: 'Chill', icon: '☕', isLocked: false, password: '', users: new Map() },
+  'vip': { name: 'VİP', icon: '👑', isLocked: true, password: 'c2el22pkw', users: new Map() }
 };
 
 const ROOMS_FILE = path.join(__dirname, 'rooms.json');
