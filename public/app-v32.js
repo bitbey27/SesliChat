@@ -1512,11 +1512,38 @@ class VoiceChatApp {
         // === SAYFA YENİLEME === - son girilen odayı localStorage'a kaydet
         localStorage.setItem('currentRoom', message.roomId);
 
-        // === SOHBET KANALI ===
+        // === SOHBET KANALI + ESKİ ODANIN MÜZİK KUTULARI ===
         // Oda değiştiyse sohbet panelini yeni kanala göre sıfırla.
         // VİP odasının sohbeti izoledir; diğer odaların sohbeti ORTAKTIR.
+        // NOT: Oda değişiminde server 'room-left' GÖNDERMEZ (join-room doğrudan
+        // taşır) — eski odanın dinleyici müzik kutuları burada temizlenmelidir.
         if (prevRoom !== message.roomId) {
             this.resetChatForRoom(message.roomId);
+            // Eski odanın dinleyici player'larını ve kutularını temizle
+            this.listenerPlayers.forEach((data) => {
+                try { if (data.player && data.player.destroy) data.player.destroy(); } catch (_) {}
+            });
+            this.listenerPlayers.clear();
+            if (this.musicOptOut) this.musicOptOut.clear();
+            document.querySelectorAll('.music-listener-controls').forEach(el => { try { el.remove(); } catch (_) {} });
+            document.querySelectorAll('[id^="music-off-"]').forEach(el => { try { el.remove(); } catch (_) {} });
+        }
+
+        // === ODA DEĞİŞİMİNDE MÜZİK YENİDEN PAYLAŞ ===
+        // Server, oda değişiminde eski odaya music-stop yollar ve paylaşımı sıfırlar.
+        // DJ hâlâ çalıyorsa yeni odaya music-start TEKRAR gönderilmelidir —
+        // yoksa yeni odadakiler müziği hiç duymaz.
+        if (prevRoom && prevRoom !== message.roomId && this.isSharingMusic && this.currentVideoId) {
+            let djPlaying = true;
+            try {
+                djPlaying = this.ytPlayer && this.ytPlayerReady && this.ytPlayer.getPlayerState() === 1;
+            } catch (_) {}
+            if (djPlaying) {
+                this.isSharingMusic = false;
+                setTimeout(() => {
+                    try { this.startMusicShare(); } catch (_) {}
+                }, 400);
+            }
         }
 
         // UI güncelle
@@ -1659,6 +1686,13 @@ class VoiceChatApp {
         this.chatMessages.innerHTML = '<div class="chat-welcome-msg"><span>👋</span> Sesli kanala hoş geldin! Buradan mesaj yazabilirsin.</div>';
         this.isVipChannel = false;
         this.updateChatChannelTag();
+
+        // === DİNLEYİCİ MÜZİK KUTULARINI DOM'DAN TEMİZLE ===
+        // Eski odadan kalan ölü kutular (aynı ID'li) getElementById'yi yanlış
+        // elemana yönlendirip yeni kutunun 'Sesi Aç' banner'ının görünmemesine
+        // neden oluyordu → oda değişince dinleyici müziği duyamıyordu.
+        document.querySelectorAll('.music-listener-controls').forEach(el => { try { el.remove(); } catch (_) {} });
+        document.querySelectorAll('[id^="music-off-"]').forEach(el => { try { el.remove(); } catch (_) {} });
         
         // Ekran paylaşımı kapanır
         if (this.isScreenSharing) this.stopScreenShare();
@@ -3603,10 +3637,12 @@ class VoiceChatApp {
             if (offIndicator) offIndicator.remove();
         }
 
-        // Eğer kullanıcı bu şarkı için X ile kapatmışsa → otomatik çalma
-        if (this.musicOptOut && this.musicOptOut.get(djId) === true) {
-            console.log(`[Music] DJ ${djName} yeni şarkı açtı ama kullanıcı X ile kapatmış, otomatik çalma`);
-            // Yine de 'music off' indikatörünü güncelle (yeni şarkı adını göster)
+        // Eğer kullanıcı BU şarkıyı X ile kapatmışsa → otomatik çalma
+        // (closeListenerMusic obje saklıyor — .optedOut ile kontrol edilmeli)
+        const optOut = this.musicOptOut && this.musicOptOut.get(djId);
+        if (optOut && optOut.optedOut) {
+            console.log(`[Music] DJ ${djName} aynı şarkıyı paylaştı ama kullanıcı X ile kapatmış, çalmıyor`);
+            // Yine de 'music off' indikatörünü güncelle (şarkı adını göster)
             this.updateMusicOffIndicator(djId, djName, trackName);
             return;
         }
@@ -3640,9 +3676,13 @@ class VoiceChatApp {
             try { data.player.pauseVideo(); } catch (_) {}
             try { data.player.mute(); } catch (_) {}
         }
-        // Widget'ı gizle
-        const box = document.getElementById(`music-controls-${djId}`);
-        if (box) box.remove();
+        // Widget'ı gizle (kendi wrapper'ı üzerinden — duplicate ID güvenli)
+        if (data && data.wrapper) {
+            try { data.wrapper.remove(); } catch (_) {}
+        } else {
+            const box = document.getElementById(`music-controls-${djId}`);
+            if (box) box.remove();
+        }
         // Opt-out state'i kaydet (BU ŞARKI için)
         if (!this.musicOptOut) this.musicOptOut = new Map();
         const djName = data ? data.djName : 'DJ';
@@ -3734,19 +3774,61 @@ class VoiceChatApp {
         }
     }
 
+    /** Otomatik unmute dener, başarısızsa mute-first moda döner (banner açık kalır) */
+    _tryAutoUnmuteListener(djId, vol) {
+        const d = this.listenerPlayers.get(djId);
+        if (!d || !d.player || !d.ready || d.userMuted) return;
+        try {
+            d.player.unMute();
+            d.player.setVolume(vol);
+            d.player.playVideo();
+        } catch (_) {}
+        // 2 sn sonra doğrula — tarayıcı sesli oynatmayı engellemiş olabilir
+        setTimeout(() => {
+            const dd = this.listenerPlayers.get(djId);
+            if (!dd || !dd.player || !dd.ready || dd.userMuted) return;
+            let audible = false;
+            try { audible = dd.player.getPlayerState() === 1 && !dd.player.isMuted(); } catch (_) {}
+            if (audible) {
+                dd.mutedPendingGesture = false;
+                this._hideUnlockOverlay(djId);
+            } else {
+                // Engellendi → mute-first'e dön, banner görünür kalır
+                try { dd.player.mute(); dd.player.playVideo(); } catch (_) {}
+                dd.mutedPendingGesture = true;
+                this._showUnlockOverlay(djId);
+            }
+        }, 2000);
+    }
+
     checkMusicSync() {
         if (!this.currentRoom || this.listenerPlayers.size === 0) return;
         this.listenerPlayers.forEach((data, djId) => {
             // Kullanıcı X ile kapatmışsa → atla
             if (this.musicOptOut && this.musicOptOut.get(djId)) return;
             if (!data || !data.player || !data.ready) return;
+            // Kullanıcı kendi susturmuşsa → dokunma
+            if (data.userMuted) return;
+            // Video gömülemiyor (101/150) → force-play döngüsünü ve toast spam'ini durdur
+            if (data.errored) return;
             try {
                 const state = data.player.getPlayerState();
+                const isMuted = data.player.isMuted();
                 // 1=playing, 2=paused, 3=buffering, 5=cued, -1=unstarted
-                // Eğer durmuşsa veya başlamadıysa → zorla çal
+                // Eğer durmuşsa veya başlamadıysa → zorla çal (muted autoplay çalışır)
                 if (state === 2 || state === 5 || state === -1 || state === 0) {
                     console.log(`[Music] DJ ${djId} müziği durmuş — force play (state: ${state})`);
                     data.player.playVideo();
+                }
+                // === BANNER DURUM SENKRONU ===
+                // Sessiz çalıyorsa banner görünür; sesli çalıyorsa gizli.
+                // (Banner yanlış kutuda açılıp kaybolabildiği için gerçek player
+                //  durumundan türetilir — kullanıcı hiç habersiz kalmaz)
+                if (isMuted && data.mutedPendingGesture) {
+                    this._showUnlockOverlay(djId);
+                } else if (!isMuted && state === 1) {
+                    data.mutedPendingGesture = false;
+                    this._hideUnlockOverlay(djId);
                 }
             } catch (e) {}
         });
@@ -3787,13 +3869,13 @@ class VoiceChatApp {
             // Play/pause durumunu senkronize et
             if (message.isPlaying) {
                 const state = data.player.getPlayerState();
-                if (state !== 1) data.player.playVideo();
+                if (state !== 1 && !data.errored) data.player.playVideo();
             } else {
                 const state = data.player.getPlayerState();
                 if (state === 1) data.player.pauseVideo();
             }
-            // UI güncelle
-            const box = document.getElementById(`music-controls-${djId}`);
+            // UI güncelle (kendi wrapper'ı üzerinden)
+            const box = data.wrapper || document.getElementById(`music-controls-${djId}`);
             if (box) {
                 const playIcon = box.querySelector('.music-dj-play-icon');
                 if (playIcon) playIcon.textContent = message.isPlaying ? '🎵' : '⏸';
@@ -3812,18 +3894,51 @@ class VoiceChatApp {
 
     /** Dinleyici tarafında bir DJ için müzik kutusu oluştur */
     renderListenerMusicBox(djId, djName, trackName, videoId) {
-        // Eğer zaten varsa, sadece videoyu güncelle
-        let existing = this.listenerPlayers.get(djId);
+        // === CANLI PLAYER VAR MI? ===
+        // Varsa DOM'A HİÇ DOKUNMA — sadece videoyu güncelle.
+        // (Duplicate-ID temizliği yanlışlıkla canlı kutuyu silebiliyordu)
+        const existing = this.listenerPlayers.get(djId);
         if (existing && existing.ready && existing.player) {
-            try { existing.player.loadVideoById(videoId); } catch (_) {}
-            // Track adı güncelle
-            const box = document.getElementById(`music-controls-${djId}`);
-            if (box) {
-                const t = box.querySelector('.music-dj-track');
+            try {
+                existing.player.loadVideoById(videoId);
+                existing.errored = false; // yeni video — hata durumunu sıfırla
+            } catch (_) {}
+            existing.videoId = videoId;
+            existing.trackName = trackName || existing.trackName;
+            // Track adı güncelle (kendi wrapper'ı üzerinden — duplicate ID güvencesi)
+            if (existing.wrapper) {
+                const t = existing.wrapper.querySelector('.music-dj-track');
                 if (t && trackName) t.textContent = trackName;
             }
             return;
         }
+
+        // === PLAYER OLUŞTURULUYOR MU? (henüz ready değil) ===
+        // Yarış durumu: hızlı şarkı değişiminde / çift music-start'ta ikinci
+        // kutu açılıyordu. Player oluşturulurken gelen videoyu pending'e yaz,
+        // yeni kutu AÇMA — mevcut kutu kullanılır.
+        if (existing && existing.wrapper && existing.wrapper.isConnected) {
+            existing.pendingVideoId = videoId;
+            existing.videoId = videoId;
+            existing.trackName = trackName || existing.trackName;
+            const t = existing.wrapper.querySelector('.music-dj-track');
+            if (t && trackName) t.textContent = trackName;
+            // Player daha önce oluşturulamadıysa ve API hazırsa → TEKRAR DENE
+            if (!existing.creatingPlayer && (!existing.player || !existing.ready) && this.ytApiReady) {
+                this.createListenerPlayer(djId, videoId);
+            }
+            return;
+        }
+
+        // === CANLI PLAYER YOK → ESKİ ÖLÜ KUTULARI TEMİZLE ===
+        // Oda geçişlerinde player'lar temizleniyor ama eski kutu DOM'da kalabiliyordu.
+        // Duplicate ID, getElementById'nin yanlış kutuyu bulmasına yol açıyor ve
+        // yeni player'ın 'Sesi Aç' banner'ı hiç görünmüyordu.
+        // NOT: queryAll — aynı ID'li TÜM elemanlar temizlenir (canlı wrapper hariç)
+        const liveWrapper = existing ? existing.wrapper : null;
+        document.querySelectorAll(`#music-controls-${djId}`).forEach(el => {
+            if (el !== liveWrapper) { try { el.remove(); } catch (_) {} }
+        });
 
         const container = document.querySelector('.voice-body') || this.voiceParticipants.parentNode;
         const box = document.createElement('div');
@@ -3907,6 +4022,7 @@ class VoiceChatApp {
             videoHidden: false,
             userMuted: false,
             mutedPendingGesture: false,
+            errored: false,
             volume: 30,
             pendingVideoId: videoId,
             djName: djName,
@@ -3931,6 +4047,7 @@ class VoiceChatApp {
             this.createListenerPlayer(djId, videoId);
         } else {
             // API hazır değil — onYtApiReady'de oluşturulacak
+            // (pendingVideoId zaten data'da)
         }
     }
 
@@ -3938,9 +4055,12 @@ class VoiceChatApp {
     createListenerPlayer(djId, videoId) {
         const data = this.listenerPlayers.get(djId);
         if (!data) return;
+        // Zaten oluşturuluyor/oluşturuldu — tekrar deneme
+        if (data.creatingPlayer || (data.player && data.ready)) return;
         const containerId = `yt-listener-${djId}`;
         const container = document.getElementById(containerId);
         if (!container) return;
+        data.creatingPlayer = true;
         try {
             // eslint-disable-next-line no-undef
             const player = new YT.Player(containerId, {
@@ -3961,27 +4081,33 @@ class VoiceChatApp {
                 events: {
                     onReady: (e) => {
                         data.ready = true;
+                        data.creatingPlayer = false;
                         data.player = e.target;
                         const vol = (typeof data.volume === 'number') ? data.volume : 30;
                         e.target.setVolume(vol);
                         if (data.userMuted) {
-                            // Kullanıcı kendi mute etmiş — kalsın
-                            e.target.mute();
+                            // Kullanıcı kendi susturmuş — sessiz kalsın, banner gizli
+                            try { e.target.mute(); } catch (_) {}
                             data.mutedPendingGesture = false;
                             this._hideUnlockOverlay(djId);
-                        } else if (!this._ytAudioUnlocked) {
-                            // AUTOPLAY POLICY FIX: muted autoplay her zaman çalışır.
-                            // Önce mute → playVideo → kullanıcı "Sesi Aç" butonuna basınca unmute
-                            e.target.mute();
-                            try { e.target.playVideo(); } catch (_) {}
-                            data.mutedPendingGesture = true;
-                            this._showUnlockOverlay(djId);
-                            this._unlockYtAudioOnGesture();
-                        } else {
-                            // Kullanıcı zaten etkileşim yapmış — direkt sesli çal
-                            try { e.target.playVideo(); } catch (_) {}
-                            data.mutedPendingGesture = false;
-                            this._hideUnlockOverlay(djId);
+                            return;
+                        }
+                        // === MUTE-FIRST (her zaman) ===
+                        // Muted autoplay tüm tarayıcılarda çalışır; sesli oynatma
+                        // kullanıcı etkileşimi gerektirir. Önce sessiz başlat,
+                        // sonra banner ile ses açtır (veya daha önce açtıysa
+                        // otomatik unmute dene ve doğrula).
+                        try { e.target.mute(); } catch (_) {}
+                        try { e.target.playVideo(); } catch (_) {}
+                        data.mutedPendingGesture = true;
+                        this._showUnlockOverlay(djId);
+                        this._unlockYtAudioOnGesture();
+
+                        // Daha önce ses açmış kullanıcı → otomatik unmute DENE, sonra DOĞRULA
+                        if (this._ytAudioUnlocked) {
+                            setTimeout(() => {
+                                this._tryAutoUnmuteListener(djId, vol);
+                            }, 800);
                         }
                     },
                     onStateChange: (e) => {
@@ -3990,6 +4116,7 @@ class VoiceChatApp {
                     onError: (e) => {
                         const code = e.data;
                         if (code === 101 || code === 150) {
+                            data.errored = true; // force-play döngüsünü durdur
                             this.showToast('⚠️', 'Bu video gömülü oynatmayı desteklemiyor. DJ başka video seçmeli.');
                             this._hideUnlockOverlay(djId);
                         } else if (code === 2 || code === 5 || code === 100) {
@@ -4002,6 +4129,8 @@ class VoiceChatApp {
             });
             data.player = player;
         } catch (e) {
+            // Oluşturma başarısız (geçersiz video ID vb.) — tekrar denenebilir
+            data.creatingPlayer = false;
             console.warn('Listener YT player oluşturulamadı:', e);
         }
     }
@@ -4056,12 +4185,19 @@ class VoiceChatApp {
     }
 
     _showUnlockOverlay(djId) {
-        const el = document.getElementById(`music-unlock-${djId}`);
+        // Doğru kutuyu bul: önce bu DJ'nin canlı wrapper'ı, yoksa ID ile (eski yöntem)
+        const data = this.listenerPlayers.get(djId);
+        const el = (data && data.wrapper)
+            ? data.wrapper.querySelector(`#music-unlock-${djId}`)
+            : document.getElementById(`music-unlock-${djId}`);
         if (el) el.classList.remove('hidden');
     }
 
     _hideUnlockOverlay(djId) {
-        const el = document.getElementById(`music-unlock-${djId}`);
+        const data = this.listenerPlayers.get(djId);
+        const el = (data && data.wrapper)
+            ? data.wrapper.querySelector(`#music-unlock-${djId}`)
+            : document.getElementById(`music-unlock-${djId}`);
         if (el) el.classList.add('hidden');
     }
 

@@ -585,6 +585,41 @@ wss.on('connection', (ws) => {
             return;
           }
 
+          // === ÇİFT KATILIM KORUMASI (idempotent join) ===
+          // Kullanıcı zaten bu odadaysa tekrar katılmayı yoksay — sadece
+          // durum mesajlarını (room-joined + müzik + sohbet geçmişi) yeniden
+          // gönder. (Çift join-room → çift music-start → istemcide
+          // yarış durumu / ikinci müzik kutusuna yol açıyordu.)
+          if (user.currentRoom === roomId && rooms[roomId].users.has(userId)) {
+            const sameRoomExisting = Array.from(rooms[roomId].users.values())
+              .filter(u => u.id !== userId)
+              .map(u => ({ id: u.id, username: u.username }));
+            ws.send(JSON.stringify({
+              type: 'room-joined',
+              roomId,
+              existingUsers: sameRoomExisting
+            }));
+            if (rooms[roomId].currentDjId && rooms[roomId].currentVideoId) {
+              const djUser = connectedUsers.get(rooms[roomId].currentDjId);
+              ws.send(JSON.stringify({
+                type: 'music-start',
+                djId: rooms[roomId].currentDjId,
+                djName: djUser ? djUser.username : 'DJ',
+                trackName: rooms[roomId].currentTrackName || 'Müzik',
+                youtubeVideoId: rooms[roomId].currentVideoId,
+                isPlaying: true,
+                currentTime: 0
+              }));
+            }
+            const sameHist = getChatHistory(chatHistoryKeyForRoom(roomId));
+            if (sameHist.length > 0) {
+              ws.send(JSON.stringify({ type: 'chat-history', messages: sameHist }));
+            }
+            broadcastRoomUpdate();
+            broadcastOnlineUsers();
+            return;
+          }
+
           // Önceki odadan ayrıl (şifre doğrulandıktan sonra)
           if (user.currentRoom && rooms[user.currentRoom]) {
             // EĞER MÜZİK PAYLAŞIYORDUYSA — eski odaya music-stop yayınla!
