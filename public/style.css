@@ -984,6 +984,40 @@ body {
     letter-spacing: 0.5px;
 }
 
+/* === SOHBET KANAL ETİKETİ (👑 VİP / 🌍 Ortak) === */
+.chat-channel-tag {
+    display: inline-block;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 10px;
+    margin-left: 6px;
+    letter-spacing: 0.3px;
+    vertical-align: middle;
+    text-transform: none;
+}
+
+.chat-channel-tag.vip {
+    background: linear-gradient(135deg, rgba(255, 193, 7, 0.25), rgba(255, 152, 0, 0.25));
+    color: #ffd54f;
+    border: 1px solid rgba(255, 193, 7, 0.45);
+    box-shadow: 0 0 8px rgba(255, 193, 7, 0.2);
+}
+
+.chat-channel-tag.common {
+    background: rgba(88, 101, 242, 0.18);
+    color: var(--text-muted);
+    border: 1px solid rgba(88, 101, 242, 0.35);
+}
+
+/* VİP kanal mesajlarında isim yanındaki küçük taç */
+.chat-vip-badge {
+    font-size: 11px;
+    margin-left: 4px;
+    vertical-align: middle;
+    filter: drop-shadow(0 0 3px rgba(255, 193, 7, 0.5));
+}
+
 .chat-messages {
     flex: 1;
     min-height: 0; /* Flexbox taşma sorununu çözer */

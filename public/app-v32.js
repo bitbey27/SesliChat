@@ -151,6 +151,9 @@ class VoiceChatApp {
         this.chatMessages = document.getElementById('chat-messages');
         this.chatInputForm = document.getElementById('chat-input-form');
         this.chatInput = document.getElementById('chat-input');
+        // Sohbet kanal etiketi (👑 VİP / 🌍 Ortak)
+        this.chatChannelTag = document.getElementById('chat-channel-tag');
+        this.isVipChannel = false;
         
         // Modallar ve Yeni Araçlar
         this.settingsBtn = document.getElementById('settings-btn');
@@ -1473,9 +1476,17 @@ class VoiceChatApp {
     }
 
     onRoomJoined(message) {
+        const prevRoom = this.currentRoom;
         this.currentRoom = message.roomId;
         // === SAYFA YENİLEME === - son girilen odayı localStorage'a kaydet
         localStorage.setItem('currentRoom', message.roomId);
+
+        // === SOHBET KANALI ===
+        // Oda değiştiyse sohbet panelini yeni kanala göre sıfırla.
+        // VİP odasının sohbeti izoledir; diğer odaların sohbeti ORTAKTIR.
+        if (prevRoom !== message.roomId) {
+            this.resetChatForRoom(message.roomId);
+        }
 
         // UI güncelle
         if (this.welcomeView) this.welcomeView.classList.add('hidden');
@@ -1515,6 +1526,41 @@ class VoiceChatApp {
 
         this.playSound('join');
         this.showToast('🔊', 'Sesli kanala katıldın!');
+    }
+
+    // =========================================
+    // Sohbet Kanalı Yönetimi
+    // VİP odası → izole sohbet (sadece odadakiler görür)
+    // Diğer odalar → ORTAK sohbet (vip dışındaki tüm odalar)
+    // =========================================
+    resetChatForRoom(roomId) {
+        this.isVipChannel = roomId === 'vip';
+        if (this.isVipChannel) {
+            this.chatMessages.innerHTML = '<div class="chat-welcome-msg"><span>👑</span> VİP sohbet kanalındasın. Bu kanalı sadece bu odadaki üyeler görebilir.</div>';
+        } else {
+            this.chatMessages.innerHTML = '<div class="chat-welcome-msg"><span>👋</span> Ortak sohbet kanalındasın. Bu kanalı tüm odalardaki üyeler görür.</div>';
+        }
+        this.updateChatChannelTag();
+    }
+
+    updateChatChannelTag() {
+        if (!this.chatChannelTag) return;
+        if (!this.currentRoom) {
+            this.chatChannelTag.textContent = '';
+            this.chatChannelTag.classList.add('hidden');
+            return;
+        }
+        if (this.isVipChannel) {
+            this.chatChannelTag.textContent = '👑 VİP kanalı';
+            this.chatChannelTag.classList.add('vip');
+            this.chatChannelTag.classList.remove('common');
+            this.chatChannelTag.classList.remove('hidden');
+        } else {
+            this.chatChannelTag.textContent = '🌍 Ortak kanal';
+            this.chatChannelTag.classList.add('common');
+            this.chatChannelTag.classList.remove('vip');
+            this.chatChannelTag.classList.remove('hidden');
+        }
     }
 
     // =========================================
@@ -1569,6 +1615,8 @@ class VoiceChatApp {
 
         // Chat temizle
         this.chatMessages.innerHTML = '<div class="chat-welcome-msg"><span>👋</span> Sesli kanala hoş geldin! Buradan mesaj yazabilirsin.</div>';
+        this.isVipChannel = false;
+        this.updateChatChannelTag();
         
         // Ekran paylaşımı kapanır
         if (this.isScreenSharing) this.stopScreenShare();
@@ -2362,10 +2410,11 @@ class VoiceChatApp {
         safeText = stickerResult.html;
         
         const avatarColor = message.color || '#5865F2';
+        const vipBadge = message.channel === 'vip' ? '<span class="chat-vip-badge" title="VİP kanalı">👑</span>' : '';
 
         msgEl.innerHTML = `
             <div class="chat-msg-header">
-                <span class="chat-msg-author" style="color: ${avatarColor}">${message.username}</span>
+                <span class="chat-msg-author" style="color: ${avatarColor}">${message.username}${vipBadge}</span>
                 <span class="chat-msg-time">${timeStr}</span>
             </div>
             <div class="chat-msg-text">${safeText}</div>

@@ -171,6 +171,31 @@ loadRooms();
 // Tüm bağlı kullanıcılar
 const connectedUsers = new Map();
 
+// === SOHBET KANALI AYRIMI ===
+// 'vip' gibi özel odalar kendi sohbet kanalına sahiptir (izole).
+// Diğer tüm odalar TEK bir ORTAK sohbet kanalında konuşur.
+const PRIVATE_CHAT_ROOM_IDS = new Set(['vip']);
+
+function isPrivateChatRoom(roomId) {
+  return PRIVATE_CHAT_ROOM_IDS.has(roomId);
+}
+
+// Bir odadan yazılan mesajın kime gideceğini belirler:
+// - Özel oda (vip) → yalnızca o odadaki kullanıcılar
+// - Diğer odalar → vip dışındaki tüm oda kullanıcıları (ortak kanal)
+function chatTargetsForRoom(roomId) {
+  if (isPrivateChatRoom(roomId)) {
+    return rooms[roomId] ? Array.from(rooms[roomId].users.values()) : [];
+  }
+  const targets = [];
+  connectedUsers.forEach((u) => {
+    if (u.currentRoom && !isPrivateChatRoom(u.currentRoom)) {
+      targets.push(u);
+    }
+  });
+  return targets;
+}
+
 function broadcastRoomUpdate() {
   const roomData = {};
   for (const [id, room] of Object.entries(rooms)) {
@@ -672,16 +697,20 @@ wss.on('connection', (ws) => {
           if (!user || !user.currentRoom) return;
           const room = rooms[user.currentRoom];
           if (!room) return;
+          const isVipChat = isPrivateChatRoom(user.currentRoom);
           const chatMsg = JSON.stringify({
             type: 'chat-message',
             userId: userId,
             username: user.username,
             color: user.color,
+            channel: isVipChat ? 'vip' : 'common',
             message: message.message.substring(0, 500),
             timestamp: Date.now()
           });
-          room.users.forEach((u) => {
-            if (u.ws.readyState === WebSocket.OPEN) {
+          // VIP odasından yazılan mesaj SADECE vip odasındakilere gider.
+          // Diğer odalardan yazılanlar tüm diğer oda üyelerine (ortak kanal) gider.
+          chatTargetsForRoom(user.currentRoom).forEach((u) => {
+            if (u.ws && u.ws.readyState === WebSocket.OPEN) {
               u.ws.send(chatMsg);
             }
           });
@@ -733,10 +762,12 @@ wss.on('connection', (ws) => {
 
           const room = rooms[adminUser.currentRoom];
           if (!room) return;
-          
+
+          // Sohbet temizleme de kanal kuralına uyar:
+          // VIP'te temizlerse sadece VİP sohbeti, başka odadaysa ortak sohbet temizlenir
           const clearMsg = JSON.stringify({ type: 'clear-chat' });
-          room.users.forEach((u) => {
-            if (u.ws.readyState === WebSocket.OPEN) {
+          chatTargetsForRoom(adminUser.currentRoom).forEach((u) => {
+            if (u.ws && u.ws.readyState === WebSocket.OPEN) {
               u.ws.send(clearMsg);
             }
           });
