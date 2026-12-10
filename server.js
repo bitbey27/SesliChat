@@ -196,6 +196,32 @@ function chatTargetsForRoom(roomId) {
   return targets;
 }
 
+// === KALICI SOHBET GEÇMİŞİ ===
+// Odaya girip çıkanlar arasında sohbet korunur.
+// Kanal bazlı: 'common' (vip dışı tüm odalar) + her özel oda kendi geçmişi.
+// VIP geçmişi asla ortak kanala sızmaz.
+const CHAT_HISTORY_LIMIT = 100;
+const chatHistories = new Map(); // key: 'common' | privateRoomId
+
+function chatHistoryKeyForRoom(roomId) {
+  return isPrivateChatRoom(roomId) ? roomId : 'common';
+}
+
+function getChatHistory(key) {
+  if (!chatHistories.has(key)) chatHistories.set(key, []);
+  return chatHistories.get(key);
+}
+
+function pushChatHistory(key, msgObj) {
+  const hist = getChatHistory(key);
+  hist.push(msgObj);
+  if (hist.length > CHAT_HISTORY_LIMIT) hist.splice(0, hist.length - CHAT_HISTORY_LIMIT);
+}
+
+function clearChatHistory(key) {
+  chatHistories.set(key, []);
+}
+
 function broadcastRoomUpdate() {
   const roomData = {};
   for (const [id, room] of Object.entries(rooms)) {
@@ -203,6 +229,8 @@ function broadcastRoomUpdate() {
       name: room.name,
       icon: room.icon,
       isLocked: room.isLocked,
+      // Özel sohbet kanalı mı? (vip → adminler bile şifre girer)
+      isPrivateChat: isPrivateChatRoom(id),
       users: Array.from(room.users.values()).map(u => ({
         id: u.id,
         username: u.username,
@@ -544,7 +572,20 @@ wss.on('connection', (ws) => {
           const user = connectedUsers.get(userId);
           if (!user) return;
 
-          // Önceki odadan ayrıl
+          const roomId = message.roomId;
+          const attemptPassword = message.password || '';
+          if (!rooms[roomId]) return;
+
+          // === ŞİFRE KONTROLÜ — ESİKİ ODADAN AYRILMADAN ÖNCE YAPILIR ===
+          // (yanlış şifrede kullanıcı mevcut odasında güvenle kalır, arada kalmaz)
+          // VİP gibi özel sohbet odalarına ADMİNLER BİLE şifre bilmeden giremez.
+          const adminBypass = user.role === 'admin' && !isPrivateChatRoom(roomId);
+          if (rooms[roomId].isLocked && !adminBypass && rooms[roomId].password !== attemptPassword) {
+            ws.send(JSON.stringify({ type: 'room-join-error', message: 'Hatalı oda şifresi!' }));
+            return;
+          }
+
+          // Önceki odadan ayrıl (şifre doğrulandıktan sonra)
           if (user.currentRoom && rooms[user.currentRoom]) {
             // EĞER MÜZİK PAYLAŞIYORDUYSA — eski odaya music-stop yayınla!
             if (user.isSharingMusic) {
@@ -564,16 +605,6 @@ wss.on('connection', (ws) => {
                 }));
               }
             });
-          }
-
-          const roomId = message.roomId;
-          const attemptPassword = message.password || '';
-          if (!rooms[roomId]) return;
-
-          // Şifre kontrolü (Adminler şifresiz girebilir)
-          if (rooms[roomId].isLocked && user.role !== 'admin' && rooms[roomId].password !== attemptPassword) {
-            ws.send(JSON.stringify({ type: 'room-join-error', message: 'Hatalı oda şifresi!' }));
-            return;
           }
 
           // Odadaki mevcut kullanıcılara yeni kullanıcıyı bildir
@@ -620,6 +651,15 @@ wss.on('connection', (ws) => {
               isPlaying: true,
               currentTime: 0
             }));
+          }
+
+          // === KALICI SOHBET GEÇMİŞİ ===
+          // Odaya giren, o kanalın önceki mesajlarını görür:
+          // - vip odasına giren → sadece VİP geçmişi
+          // - diğer odaya giren → ortak kanal geçmişi
+          const joinHist = getChatHistory(chatHistoryKeyForRoom(roomId));
+          if (joinHist.length > 0) {
+            ws.send(JSON.stringify({ type: 'chat-history', messages: joinHist }));
           }
 
           broadcastRoomUpdate();
@@ -698,7 +738,7 @@ wss.on('connection', (ws) => {
           const room = rooms[user.currentRoom];
           if (!room) return;
           const isVipChat = isPrivateChatRoom(user.currentRoom);
-          const chatMsg = JSON.stringify({
+          const chatMsgObj = {
             type: 'chat-message',
             userId: userId,
             username: user.username,
@@ -706,7 +746,10 @@ wss.on('connection', (ws) => {
             channel: isVipChat ? 'vip' : 'common',
             message: message.message.substring(0, 500),
             timestamp: Date.now()
-          });
+          };
+          // Kalıcı geçmişe ekle (kanal bazlı: vip geçmişi ayrı, ortak ayrı)
+          pushChatHistory(chatHistoryKeyForRoom(user.currentRoom), chatMsgObj);
+          const chatMsg = JSON.stringify(chatMsgObj);
           // VIP odasından yazılan mesaj SADECE vip odasındakilere gider.
           // Diğer odalardan yazılanlar tüm diğer oda üyelerine (ortak kanal) gider.
           chatTargetsForRoom(user.currentRoom).forEach((u) => {
@@ -771,6 +814,8 @@ wss.on('connection', (ws) => {
               u.ws.send(clearMsg);
             }
           });
+          // İlgili kanalın kalıcı geçmişi de temizlenir
+          clearChatHistory(chatHistoryKeyForRoom(adminUser.currentRoom));
           break;
         }
 

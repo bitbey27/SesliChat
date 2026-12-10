@@ -154,6 +154,8 @@ class VoiceChatApp {
         // Sohbet kanal etiketi (👑 VİP / 🌍 Ortak)
         this.chatChannelTag = document.getElementById('chat-channel-tag');
         this.isVipChannel = false;
+        // Son denenen oda — hatalı şifrede kayıtlı şifri silmek için
+        this.lastJoinAttemptRoom = null;
         
         // Modallar ve Yeni Araçlar
         this.settingsBtn = document.getElementById('settings-btn');
@@ -1182,9 +1184,27 @@ class VoiceChatApp {
                 this.showToast('⚠️', message.message);
                 break;
                 
-            case 'room-join-error':
+            case 'room-join-error': {
+                // === HATALI ŞİFRE — KAYITLI ŞİFREYİ SİL VE MODALI TEKRAR AÇ ===
+                // Kayıtlı (eski/yanlış) şifreyle otomatik deneme başarısız olduysa,
+                // kullanıcıdan yeni şifre istenir.
+                const failedRoom = this.lastJoinAttemptRoom;
+                if (failedRoom && this.roomPasswords[failedRoom]) {
+                    delete this.roomPasswords[failedRoom];
+                    localStorage.setItem('roomPasswords', JSON.stringify(this.roomPasswords));
+                }
                 this.showToast('❌', message.message);
+                if (failedRoom) {
+                    const failedInfo = this.roomsList && this.roomsList[failedRoom];
+                    if (failedInfo && failedInfo.isLocked) {
+                        this.pendingRoomId = failedRoom;
+                        this.roomPasswordInput.value = '';
+                        this.passwordModal.classList.remove('hidden');
+                    }
+                }
+                this.lastJoinAttemptRoom = null;
                 break;
+            }
 
             case 'room-update':
                 this.updateChannelList(message.rooms);
@@ -1196,6 +1216,11 @@ class VoiceChatApp {
 
             case 'room-joined':
                 this.onRoomJoined(message);
+                break;
+
+            case 'chat-history':
+                // Kalıcı sohbet geçmişi — odaya girince önceki mesajlar yüklenir
+                this.loadChatHistory(message.messages);
                 break;
 
             case 'room-left':
@@ -1428,21 +1453,27 @@ class VoiceChatApp {
         }
 
         const roomInfo = this.roomsList && this.roomsList[roomId];
-        if (roomInfo && roomInfo.isLocked && this.role !== 'admin') {
-            // Kayıtlı şifre var mı kontrol et
-            if (this.roomPasswords[roomId]) {
-                return this.executeJoinRoom(roomId, this.roomPasswords[roomId]);
+        if (roomInfo && roomInfo.isLocked) {
+            // VİP gibi özel odalarda ADMİNLER BİLE şifre girer
+            const adminBypass = this.role === 'admin' && !roomInfo.isPrivateChat;
+            if (!adminBypass) {
+                // Kayıtlı şifre var mı kontrol et
+                if (this.roomPasswords[roomId]) {
+                    return this.executeJoinRoom(roomId, this.roomPasswords[roomId]);
+                }
+                this.pendingRoomId = roomId;
+                this.roomPasswordInput.value = '';
+                this.passwordModal.classList.remove('hidden');
+                return;
             }
-            this.pendingRoomId = roomId;
-            this.roomPasswordInput.value = '';
-            this.passwordModal.classList.remove('hidden');
-            return;
         }
 
         this.executeJoinRoom(roomId, '');
     }
 
     async executeJoinRoom(roomId, password) {
+        // Hangi odaya katılmaya çalıştığımızı kaydet — hatalı şifrede lazım
+        this.lastJoinAttemptRoom = roomId;
         try {
             // Mikrofon erişimi al - Kullanıcının ses ayarlarını uygula
             if (!this.localStream) {
@@ -1561,6 +1592,17 @@ class VoiceChatApp {
             this.chatChannelTag.classList.remove('vip');
             this.chatChannelTag.classList.remove('hidden');
         }
+    }
+
+    // =========================================
+    // Kalıcı Sohbet Geçmişi — server'dan gelir
+    // Odaya girince o kanalın önceki mesajları yüklenir
+    // =========================================
+    loadChatHistory(messages) {
+        if (!Array.isArray(messages) || messages.length === 0) return;
+        // Hoş geldin mesajını kaldır, geçmişi olduğu gibi bas
+        this.chatMessages.innerHTML = '';
+        messages.forEach((m) => this.addChatMessage(m));
     }
 
     // =========================================
