@@ -261,7 +261,7 @@ class VoiceChatApp {
         this._ytUnlockHandler = null;
         this._ytUnlockToastShown = false;
         this.currentThumbUrl = '';
-        this.youtubeSearchEnabled = false;
+        this.youtubeSearchEnabled = true; // server artık anahtarsız scrape ile hep açık tutuyor
         this.listenerPlayers = new Map();
 
         // === NICK DEĞİŞTİRME + MOBİL MENÜ + MENU MODAL ===
@@ -826,23 +826,33 @@ class VoiceChatApp {
             }
         }
 
+        // === PROAKTİF SES KİLİDİ AÇMA ===
+        // Kullanıcı sayfada herhangi bir etkileşim yaptığında (tıklama, tuş,
+        // dokunma — oda seçme, şifre girme, mikrofona basma dahil) tarayıcı
+        // artık sesli oynatmaya izin verir demektir. Bu bayrağı şimdi aç ki,
+        // müzik başladığında (örn. VİP odada DJ şarkı açtığında) karşı taraf
+        // ANINDA sesli duysun — "Sesi Aç" bandına tıklaması gerekmesin.
+        this._unlockYtAudioOnGesture();
+
         // Sayfa açılır açılmaz /config çek — YouTube arama açık mı kapalı mı öğren
         fetch('/config').then(r => r.json()).then(c => {
-            this.youtubeSearchEnabled = !!c.youtubeSearchEnabled;
+            this.youtubeSearchEnabled = (c.youtubeSearchEnabled !== false); // artık varsayılan açık
             if (this.ytSearchStatus) {
                 if (this.youtubeSearchEnabled) {
                     this.ytSearchStatus.textContent = '🔍 Arama hazır — şarkı adı yaz, Ara\'ya bas';
                     this.ytSearchStatus.style.color = 'var(--green)';
-                    // Link toggle butonunu gizle çünkü arama çalışıyor
-                    if (this.ytLinkToggleBtn) this.ytLinkToggleBtn.style.display = 'none';
                 } else {
-                    this.ytSearchStatus.textContent = '⚠️ Arama kapalı (YOUTUBE_API_KEY yok). Link yapıştırmak için 🔗 butona bas.';
+                    this.ytSearchStatus.textContent = '⚠️ Arama kapalı. Link yapıştırmak için 🔗 butona bas.';
                     this.ytSearchStatus.style.color = 'var(--yellow)';
-                    // Link toggle butonunu göster
-                    if (this.ytLinkToggleBtn) this.ytLinkToggleBtn.style.display = 'flex';
                 }
+                // 🔗 link yapıştırma butonu HER ZAMAN görünür kalsın:
+                // arama ve link yapıştırma bir arada kullanılabilsin.
+                if (this.ytLinkToggleBtn) this.ytLinkToggleBtn.style.display = 'flex';
             }
-        }).catch(() => {});
+        }).catch(() => {
+            // /config alınamazsa aramayı yine de açık varsay (server'da hep açık)
+            this.youtubeSearchEnabled = true;
+        });
 
         // === NICK DEĞİŞTİRME ===
         // Profile kartına tıkla → modal aç
@@ -1536,7 +1546,10 @@ class VoiceChatApp {
         if (prevRoom && prevRoom !== message.roomId && this.isSharingMusic && this.currentVideoId) {
             let djPlaying = true;
             try {
-                djPlaying = this.ytPlayer && this.ytPlayerReady && this.ytPlayer.getPlayerState() === 1;
+                // 1 = çalıyor, 3 = buffering — ikisinde de odaya yeniden paylaş
+                // (buffering anında taşınırsa VİP'dekiler müziği hiç duymuyordu)
+                const st = this.ytPlayer && this.ytPlayerReady ? this.ytPlayer.getPlayerState() : -1;
+                djPlaying = (st === 1 || st === 3);
             } catch (_) {}
             if (djPlaying) {
                 this.isSharingMusic = false;
@@ -3387,7 +3400,7 @@ class VoiceChatApp {
         const q = (this.ytSearchInput.value || '').trim();
         if (!q) return;
         if (!this.youtubeSearchEnabled) {
-            this.showToast('⚠️', 'Arama kapalı. Render Dashboard\'tan YOUTUBE_API_KEY ekleyin veya link yapıştırın.');
+            this.showToast('⚠️', 'Arama şu an kullanılamıyor — YouTube linki yapıştırmayı dene.');
             return;
         }
         if (this.ytSearchStatus) {
@@ -3410,7 +3423,13 @@ class VoiceChatApp {
             }
             this.renderYoutubeResults(data.items || []);
             if (this.ytSearchStatus) {
-                this.ytSearchStatus.textContent = `${(data.items || []).length} sonuç`;
+                const n = (data.items || []).length;
+                if (data.correctedQuery) {
+                    // YouTube yazım düzeltmesi uyguladı — kullanıcıya göster
+                    this.ytSearchStatus.textContent = `“${data.correctedQuery}” için arandı — ${n} sonuç`;
+                } else {
+                    this.ytSearchStatus.textContent = `${n} sonuç`;
+                }
                 this.ytSearchStatus.style.color = 'var(--text-secondary)';
             }
         } catch (e) {
@@ -3433,7 +3452,7 @@ class VoiceChatApp {
             const el = document.createElement('div');
             el.className = 'yt-result-item';
             el.innerHTML = `
-                ${item.thumbnail ? `<img src="${this.escapeHtml(item.thumbnail)}" alt="" class="yt-thumb">` : ''}
+                ${item.thumbnail ? `<div class="yt-thumb-wrap"><img src="${this.escapeHtml(item.thumbnail)}" alt="" class="yt-thumb">${item.duration ? `<span class="yt-duration">${this.escapeHtml(item.duration)}</span>` : ''}</div>` : ''}
                 <div class="yt-info">
                     <div class="yt-title">${this.escapeHtml(item.title || 'Başlıksız')}</div>
                     <div class="yt-channel">${this.escapeHtml(item.channelTitle || '')}</div>
@@ -3774,31 +3793,45 @@ class VoiceChatApp {
         }
     }
 
-    /** Otomatik unmute dener, başarısızsa mute-first moda döner (banner açık kalır) */
-    _tryAutoUnmuteListener(djId, vol) {
+    /** Otomatik unmute dener; buffering sırasında sabırla tekrar dener.
+     *  Sesli oynatma gerçekten engellendiyse mute-first moda döner (banner görünür).
+     *  NOT: Eski sürüm 2 saniyede bir kez bakıp video henüz yüklenmemişse
+     *  (buffering) "engellendi" sanıp yeniden MUTELİYORDU — kullanıcı sesi hiç
+     *  duymuyordu. Artık yüklenene kadar beklenir. */
+    _tryAutoUnmuteListener(djId, vol, attempt) {
+        const n = attempt || 0;
         const d = this.listenerPlayers.get(djId);
         if (!d || !d.player || !d.ready || d.userMuted) return;
+        if (d.mutedPendingGesture === false) return; // arada kullanıcı/başka yol çözdü
         try {
             d.player.unMute();
-            d.player.setVolume(vol);
+            d.player.setVolume((typeof vol === 'number') ? vol : 30);
             d.player.playVideo();
         } catch (_) {}
-        // 2 sn sonra doğrula — tarayıcı sesli oynatmayı engellemiş olabilir
-        setTimeout(() => {
+        const check = () => {
             const dd = this.listenerPlayers.get(djId);
             if (!dd || !dd.player || !dd.ready || dd.userMuted) return;
-            let audible = false;
-            try { audible = dd.player.getPlayerState() === 1 && !dd.player.isMuted(); } catch (_) {}
-            if (audible) {
+            if (dd.mutedPendingGesture === false) return;
+            let state = -99, muted = true;
+            try { state = dd.player.getPlayerState(); muted = dd.player.isMuted(); } catch (_) {}
+            if (!muted && (state === 1 || state === 3)) {
+                // Sesli çalıyor veya buffering — başarılı
                 dd.mutedPendingGesture = false;
                 this._hideUnlockOverlay(djId);
+            } else if (!muted && n < 5) {
+                // unMute işledi ama video henüz başlamadı (cued/unstarted) — tekrar dene
+                setTimeout(() => this._tryAutoUnmuteListener(djId, vol, n + 1), 1500);
+            } else if (n < 5 && state !== 1) {
+                // Video yükleniyor — daha fazla bekle, KESİNLİKLE yeniden mute etme
+                setTimeout(() => this._tryAutoUnmuteListener(djId, vol, n + 1), 1500);
             } else {
-                // Engellendi → mute-first'e dön, banner görünür kalır
+                // Gerçekten engellendi → mute-first'e dön, banner görünür
                 try { dd.player.mute(); dd.player.playVideo(); } catch (_) {}
                 dd.mutedPendingGesture = true;
                 this._showUnlockOverlay(djId);
             }
-        }, 2000);
+        };
+        setTimeout(check, 1800);
     }
 
     checkMusicSync() {
@@ -3820,10 +3853,14 @@ class VoiceChatApp {
                     console.log(`[Music] DJ ${djId} müziği durmuş — force play (state: ${state})`);
                     data.player.playVideo();
                 }
-                // === BANNER DURUM SENKRONU ===
-                // Sessiz çalıyorsa banner görünür; sesli çalıyorsa gizli.
-                // (Banner yanlış kutuda açılıp kaybolabildiği için gerçek player
-                //  durumundan türetilir — kullanıcı hiç habersiz kalmaz)
+                // === BANNER DURUM SENKRONU + OTOMATİK SES AÇMA ===
+                // Kullanıcı daha önce sayfada etkileşim yaptıysa (kilit açıksa)
+                // sessiz çalan player'ı otomatik açmayı DENE — banner beklemeden.
+                if (isMuted && data.mutedPendingGesture && this._ytAudioUnlocked && !data._autoUnmuteTrying) {
+                    data._autoUnmuteTrying = true;
+                    this._tryAutoUnmuteListener(djId, data.volume);
+                    setTimeout(() => { data._autoUnmuteTrying = false; }, 4000);
+                }
                 if (isMuted && data.mutedPendingGesture) {
                     this._showUnlockOverlay(djId);
                 } else if (!isMuted && state === 1) {

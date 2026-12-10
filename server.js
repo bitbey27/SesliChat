@@ -58,60 +58,335 @@ app.get('/api/ticker', (req, res) => {
   res.json(tickerState);
 });
 
+// === YOUTUBE ARAMA — ANAHTARSIZ ===
+// Sıra: (1) YOUTUBE_API_KEY varsa resmi Data API, (2) InnerTube API
+// (youtube.com'un kendi iç JSON API'si — anahtar gerekmez, HTML parse yok),
+// (3) HTML sonuç sayfası scrape yedeği. Böylece arama HER KURULUMDA çalışır.
+const YT_SCRAPE_HEADERS = {
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+  'Accept-Language': 'tr,en;q=0.9',
+  'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+};
+
+function ytFetchText(url, timeoutMs) {
+  const https = require('https');
+  return new Promise((resolve, reject) => {
+    const req = https.get(url, { headers: YT_SCRAPE_HEADERS, timeout: timeoutMs || 9000 }, (r) => {
+      if (r.statusCode !== 200) {
+        const loc = r.headers.location || '';
+        r.resume();
+        const err = new Error('YouTube HTTP ' + r.statusCode);
+        // Google /sorry/ bot koruması — aynı IP'den çok hızlı istek gelince tetiklenir
+        if (r.statusCode === 302 && loc.includes('/sorry/')) err.sorry = true;
+        return reject(err);
+      }
+      let body = '';
+      r.on('data', (c) => { body += c; });
+      r.on('end', () => resolve(body));
+    });
+    req.on('timeout', () => { req.destroy(); reject(new Error('YouTube zaman aşımı')); });
+    req.on('error', reject);
+  });
+}
+
+/** InnerTube arama — youtube.com'un kendi iç API'si (kayıt/anahtar gerekmez).
+ *  HTML yerine düzgün JSON döner; bot korumasına HTML'den çok daha dayanıklı. */
+function youtubeSearchInnertube(query, timeoutMs) {
+  const https = require('https');
+  const payload = JSON.stringify({
+    context: { client: { clientName: 'WEB', clientVersion: '2.20240628.01.00', hl: 'tr', gl: 'TR' } },
+    query: query,
+    params: 'EgIQAQ==' // sadece video sonucu filtresi
+  });
+  return new Promise((resolve, reject) => {
+    const req = https.request('https://www.youtube.com/youtubei/v1/search?key=AIzaSyAO_FJ2SlqU8Q4STEHLTCilMIxs3MjcFXo', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(payload),
+        'User-Agent': YT_SCRAPE_HEADERS['User-Agent'],
+        'Accept-Language': 'tr,en;q=0.9',
+        'X-YouTube-Client-Name': '1',
+        'X-YouTube-Client-Version': '2.20240628.01.00'
+      },
+      timeout: timeoutMs || 9000
+    }, (r) => {
+      if (r.statusCode !== 200) {
+        r.resume();
+        return reject(new Error('InnerTube HTTP ' + r.statusCode));
+      }
+      let body = '';
+      r.on('data', (c) => { body += c; });
+      r.on('end', () => {
+        try { resolve(JSON.parse(body)); } catch (e) { reject(e); }
+      });
+    });
+    req.on('timeout', () => { req.destroy(); reject(new Error('InnerTube zaman aşımı')); });
+    req.on('error', reject);
+    req.end(payload);
+  });
+}
+
+/** ytInitialData JSON'unu HTML içinden parantez sayarak güvenle çıkarır */
+function ytExtractInitialData(html) {
+  const anchor = html.indexOf('ytInitialData');
+  if (anchor === -1) throw new Error('ytInitialData bulunamadı');
+  const start = html.indexOf('{', anchor);
+  if (start === -1) throw new Error('ytInitialData başlangıcı bulunamadı');
+  let depth = 0, inStr = false, esc = false;
+  for (let i = start; i < html.length; i++) {
+    const ch = html[i];
+    if (esc) { esc = false; continue; }
+    if (ch === '\\') { esc = true; continue; }
+    if (ch === '"') { inStr = !inStr; continue; }
+    if (inStr) continue;
+    if (ch === '{') depth++;
+    else if (ch === '}') { depth--; if (depth === 0) return JSON.parse(html.slice(start, i + 1)); }
+  }
+  throw new Error('ytInitialData JSON kapanışı bulunamadı');
+}
+
+/** JSON ağacında tüm videoRenderer düğümlerini toplar (yeni/eski layout uyumlu) */
+function ytCollectVideoRenderers(node, out, limit) {
+  if (!node || typeof node !== 'object' || out.length >= limit) return;
+  if (Array.isArray(node)) {
+    for (const n of node) ytCollectVideoRenderers(n, out, limit);
+    return;
+  }
+  const vr = node.videoRenderer || (node.videoWithContextRenderer) || null;
+  if (vr && vr.videoId) {
+    const title = (vr.title && vr.title.runs && vr.title.runs[0])
+      ? vr.title.runs[0].text
+      : (vr.headline && vr.headline.simpleText) || '';
+    const channel = (vr.ownerText && vr.ownerText.runs && vr.ownerText.runs[0])
+      ? vr.ownerText.runs[0].text
+      : (vr.longBylineText && vr.longBylineText.runs && vr.longBylineText.runs[0] ? vr.longBylineText.runs[0].text : '');
+    const duration = (vr.lengthText && vr.lengthText.simpleText) ? vr.lengthText.simpleText : '';
+    const live = !!(vr.badges && vr.badges.some(b => b.metadataBadgeRenderer &&
+      (b.metadataBadgeRenderer.label === 'LIVE' || b.metadataBadgeRenderer.style === 'BADGE_STYLE_TYPE_LIVE')));
+    out.push({ videoId: vr.videoId, title, channel, duration, live });
+  }
+  for (const key of Object.keys(node)) {
+    if (key !== 'videoRenderer' && key !== 'videoWithContextRenderer') {
+      ytCollectVideoRenderers(node[key], out, limit);
+    }
+  }
+}
+
+/** JSON ağacında didYouMeanRenderer bulur → düzeltilmiş sorgu metnini döndürür
+ *  (didYouMeanRenderer = "bunu mu demek istediniz",
+ *   correctedQueryRenderer = "şunun için sonuçlar gösteriliyor") */
+function ytFindCorrectedQuery(node) {
+  if (!node || typeof node !== 'object') return null;
+  if (Array.isArray(node)) {
+    for (const n of node) { const r = ytFindCorrectedQuery(n); if (r) return r; }
+    return null;
+  }
+  const cand = node.didYouMeanRenderer || node.correctedQueryRenderer || null;
+  if (cand && cand.correctedQuery) {
+    const runs = cand.correctedQuery.runs;
+    if (Array.isArray(runs) && runs.length) {
+      return runs.map(r => r.text || '').join('').trim() || null;
+    }
+  }
+  for (const key of Object.keys(node)) {
+    const r = ytFindCorrectedQuery(node[key]);
+    if (r) return r;
+  }
+  return null;
+}
+
+/** ytInitialData-benzeri JSON'dan sonuç listesi üretir (InnerTube + scrape ortak) */
+function ytItemsFromData(data, max) {
+  const raw = [];
+  ytCollectVideoRenderers(data, raw, max * 4);
+  const seen = new Set();
+  const items = [];
+  for (const it of raw) {
+    if (!it.videoId || !it.title || it.live || seen.has(it.videoId)) continue;
+    seen.add(it.videoId);
+    items.push({
+      videoId: it.videoId,
+      title: it.title.substring(0, 120),
+      channelTitle: it.channel.substring(0, 80),
+      duration: it.duration || '',
+      // Normalize: uzun imzalı URL yerine sabit hafif thumbnail
+      thumbnail: 'https://i.ytimg.com/vi/' + it.videoId + '/mqdefault.jpg',
+      publishedAt: null
+    });
+    if (items.length >= max) break;
+  }
+  return items;
+}
+
+/** Anahtarsız YouTube arama — ana yol InnerTube, yedek HTML scrape.
+ *  Hiç sonuç yoksa ve YouTube "bunu mu demek istediniz" öneriyorsa,
+ *  düzeltilmiş sorguyla OTOMATİK olarak bir kez daha arar. */
+async function youtubeSearchKeyless(query, limit, depth) {
+  const max = limit || 12;
+  const lvl = depth || 0;
+  let data = null;
+  let usedMethod = 'innertube';
+  try {
+    data = await youtubeSearchInnertube(query);
+  } catch (e) {
+    console.warn('[YouTube] InnerTube başarısız (' + e.message + ') — HTML scrape deneniyor');
+    usedMethod = 'scrape';
+    const html = await ytFetchText('https://www.youtube.com/results?search_query=' + encodeURIComponent(query) + '&sp=EgIQAQ%253D%253D&hl=tr');
+    data = ytExtractInitialData(html);
+  }
+  const items = ytItemsFromData(data, max);
+  // Hiç sonuç yok + yazım düzeltme önerisi var → düzeltilmiş sorguyla tekrar dene
+  if (items.length === 0 && lvl < 1) {
+    const corrected = ytFindCorrectedQuery(data);
+    if (corrected && corrected !== query) {
+      const retried = await youtubeSearchKeyless(corrected, max, lvl + 1);
+      if (retried.items.length > 0) {
+        retried.correctedQuery = corrected;
+        retried.originalQuery = query;
+        return retried;
+      }
+    }
+  }
+  return { items, correctedQuery: null, originalQuery: query, method: usedMethod };
+}
+
+// === ARAMA HIZ LİMİTİ — basit bellek-içi (IP başına dakikada 12) ===
+const searchRateMap = new Map();
+function searchRateLimited(ip) {
+  const now = Date.now();
+  const windowMs = 60000;
+  let arr = searchRateMap.get(ip);
+  if (!arr) { arr = []; searchRateMap.set(ip, arr); }
+  arr = arr.filter(t => now - t < windowMs);
+  if (arr.length >= 12) {
+    searchRateMap.set(ip, arr);
+    return true;
+  }
+  arr.push(now);
+  searchRateMap.set(ip, arr);
+  // Haritayı sınırlı tut (bellek sızıntısı olmasın)
+  if (searchRateMap.size > 5000) {
+    for (const [k, v] of searchRateMap) {
+      if (!v.some(t => now - t < windowMs)) searchRateMap.delete(k);
+    }
+  }
+  return false;
+}
+
+// === ARAMA ÖNBELLEĞİ (10 dk) — YouTube'a giden istek hacmini düşürür.
+// Render gibi paylaşımlı datacenter IP'lerinde Google bot koruması
+// hız tetiklediği için tekrarlanan sorgular önbellekten karşılanır. ===
+const searchCache = new Map(); // query(lower) → { items, correctedQuery, ts }
+const SEARCH_CACHE_TTL = 10 * 60 * 1000;
+const SEARCH_CACHE_MAX = 300;
+function searchCacheGet(q) {
+  const hit = searchCache.get(q);
+  if (!hit) return null;
+  if (Date.now() - hit.ts > SEARCH_CACHE_TTL) { searchCache.delete(q); return null; }
+  return hit;
+}
+function searchCacheSet(q, result) {
+  if (searchCache.size >= SEARCH_CACHE_MAX) {
+    // En eski girişi at
+    let oldestKey = null, oldestTs = Infinity;
+    for (const [k, v] of searchCache) { if (v.ts < oldestTs) { oldestTs = v.ts; oldestKey = k; } }
+    if (oldestKey) searchCache.delete(oldestKey);
+  }
+  searchCache.set(q, { items: result.items, correctedQuery: result.correctedQuery || null, ts: Date.now() });
+}
+
+// Google /sorry/ bot korumasına yakalanırsa tüm aramalar 60 sn duraklatılır
+let searchGlobalCooldownUntil = 0;
+
 // === YOUTUBE ARAMA ENDPOINT ===
 // Frontend bu endpoint'e POST yapıp arama sonuçlarını alır.
-// YOUTUBE_API_KEY yoksa 403 döner, frontend URL yapıştırmayı kullanır.
+// YOUTUBE_API_KEY varsa resmi Data API kullanılır; yoksa anahtarsız
+// scrape yedeği devreye girer — arama böylece HER KURULUMDA çalışır.
 app.post('/youtube-search', async (req, res) => {
   try {
-    const query = (req.body && req.body.q) || (req.query && req.query.q) || '';
+    const query = ((req.body && req.body.q) || (req.query && req.query.q) || '').trim();
     if (!query || query.length < 2) {
       return res.status(400).json({ error: 'En az 2 karakter gerekli' });
     }
-    if (!YOUTUBE_API_KEY) {
-      return res.status(403).json({
-        error: 'YOUTUBE_API_KEY ayarlı değil. URL yapıştırmayı kullanabilirsiniz.',
-        noApiKey: true
-      });
+    const ip = (req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress || '?';
+    if (searchRateLimited(ip)) {
+      return res.status(429).json({ error: 'Çok fazla arama yaptın, biraz beklemeni rica ederiz.' });
     }
-    // YouTube Data API v3 — search
-    const url = `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=12&q=${encodeURIComponent(query)}&key=${YOUTUBE_API_KEY}`;
-    const https = require('https');
-    const data = await new Promise((resolve, reject) => {
-      https.get(url, (r) => {
-        let body = '';
-        r.on('data', (chunk) => body += chunk);
-        r.on('end', () => {
-          try { resolve(JSON.parse(body)); } catch (e) { reject(e); }
+    // Google bot koruması cooldown'da mı? (önbellekte varsa yine de servis et)
+    const cooldown = Date.now() < searchGlobalCooldownUntil;
+    const qKey = query.toLowerCase();
+    const cached = searchCacheGet(qKey);
+    if (cached) {
+      return res.json({ items: cached.items, mode: 'keyless', correctedQuery: cached.correctedQuery || null, cached: true });
+    }
+    if (cooldown) {
+      const waitSec = Math.ceil((searchGlobalCooldownUntil - Date.now()) / 1000);
+      return res.status(503).json({ error: 'YouTube biraz ara verdi — ' + waitSec + ' saniye sonra tekrar dene veya link yapıştır.' });
+    }
+
+    // --- Yol 1: resmi YouTube Data API (anahtar varsa) ---
+    if (YOUTUBE_API_KEY) {
+      const url = `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=12&q=${encodeURIComponent(query)}&key=${YOUTUBE_API_KEY}`;
+      const https = require('https');
+      const data = await new Promise((resolve, reject) => {
+        const rq = https.get(url, { timeout: 9000 }, (r) => {
+          let body = '';
+          r.on('data', (chunk) => body += chunk);
+          r.on('end', () => {
+            try { resolve(JSON.parse(body)); } catch (e) { reject(e); }
+          });
         });
-      }).on('error', reject);
-    });
-
-    if (data.error) {
-      console.error('YouTube API hatası:', data.error.message);
-      return res.status(500).json({ error: 'YouTube API hatası: ' + (data.error.message || 'bilinmeyen') });
+        rq.on('timeout', () => { rq.destroy(); reject(new Error('YouTube API zaman aşımı')); });
+        rq.on('error', reject);
+      });
+      if (data.error) {
+        console.error('YouTube API hatası:', data.error.message);
+        return res.status(500).json({ error: 'YouTube API hatası: ' + (data.error.message || 'bilinmeyen') });
+      }
+      const items = (data.items || []).map(item => ({
+        videoId: item.id.videoId,
+        title: item.snippet.title,
+        channelTitle: item.snippet.channelTitle,
+        duration: '',
+        thumbnail: item.snippet.thumbnails && (item.snippet.thumbnails.medium || item.snippet.thumbnails.default)
+          ? (item.snippet.thumbnails.medium || item.snippet.thumbnails.default).url
+          : null,
+        publishedAt: item.snippet.publishedAt
+      }));
+      return res.json({ items, mode: 'api' });
     }
 
-    // Frontend için sadece gerekili alanları döndür
-    const items = (data.items || []).map(item => ({
-      videoId: item.id.videoId,
-      title: item.snippet.title,
-      channelTitle: item.snippet.channelTitle,
-      thumbnail: item.snippet.thumbnails && (item.snippet.thumbnails.medium || item.snippet.thumbnails.default)
-        ? (item.snippet.thumbnails.medium || item.snippet.thumbnails.default).url
-        : null,
-      publishedAt: item.snippet.publishedAt
-    }));
-    return res.json({ items });
+    // --- Yol 2: anahtarsız (InnerTube → HTML scrape yedeği) ---
+    try {
+      const result = await youtubeSearchKeyless(query, 12);
+      searchCacheSet(qKey, result);
+      return res.json({
+        items: result.items,
+        mode: 'keyless',
+        correctedQuery: result.correctedQuery || null
+      });
+    } catch (err) {
+      if (err && err.sorry) {
+        // Google bot koruması — 60 sn sessiz dur
+        searchGlobalCooldownUntil = Date.now() + 60000;
+        console.warn('[YouTube] Google bot koruması tetiklendi — 60 sn arama cooldown');
+        return res.status(503).json({ error: 'YouTube biraz ara verdi — 1 dakika sonra tekrar dene veya link yapıştır.' });
+      }
+      throw err;
+    }
   } catch (err) {
     console.error('YouTube search error:', err);
-    return res.status(500).json({ error: 'Sunucu hatası: ' + (err.message || 'bilinmeyen') });
+    return res.status(500).json({ error: 'Arama yapılamadı (' + (err.message || 'bilinmeyen') + '). YouTube linki yapıştırmayı deneyebilirsin.' });
   }
 });
 
-// === CONFIG ENDPOINT — frontend YOUTUBE_API_KEY olup olmadığını kontrol etsin diye ===
+// === CONFIG ENDPOINT ===
+// Arama artık HER ZAMAN açık: anahtar varsa resmi API, yoksa anahtarsız scrape.
 app.get('/config', (req, res) => {
   res.json({
-    youtubeSearchEnabled: !!YOUTUBE_API_KEY,
+    youtubeSearchEnabled: true,
+    youtubeSearchMode: YOUTUBE_API_KEY ? 'api' : 'keyless',
     version: '2.0.0'
   });
 });

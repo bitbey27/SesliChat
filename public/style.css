@@ -2460,6 +2460,28 @@ body {
     border-radius: 6px;
     background: var(--bg-tertiary);
 }
+/* Arama sonucu görsel sarmalayıcı — süre rozeti konumlanır */
+.yt-thumb-wrap {
+    position: relative;
+    width: 100%;
+}
+.yt-thumb-wrap .yt-thumb {
+    display: block;
+}
+.yt-duration {
+    position: absolute;
+    bottom: 6px;
+    right: 4px;
+    background: rgba(0, 0, 0, 0.82);
+    color: #fff;
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 5px;
+    border-radius: 4px;
+    letter-spacing: 0.2px;
+    pointer-events: none;
+    z-index: 1;
+}
 .yt-info {
     display: flex;
     flex-direction: column;
